@@ -160,6 +160,28 @@ def add_hp_args(parser: argparse.ArgumentParser):
                        help="constant: loss = (1 - kd_ratio) CE + kd_ratio KD; anneal: BAM teacher annealing "
                             "(Clark et al. 2019), the KD weight falls linearly from 1 to 0 over training and "
                             "--kd-ratio is ignored")
+    group.add_argument("--kd-token-weight", type=str, default="none", choices=["none", "teacher"],
+                       help="none: every label token gets the KD weight; teacher: token t gets kd_ratio * w_t with "
+                            "w_t = the teacher's probability of the gold token, and its CE gets the rest, "
+                            "(1 - kd_ratio * w_t) CE_t + kd_ratio * w_t KD_t (fkl and sfkl only)")
+    group.add_argument("--mto", type=str, default="none",
+                       choices=["none", "equal", "famo", "nashmtl", "fairgrad", "amtl"],
+                       help="task weighting (mto.py): none = one token mean over the batch (as before); equal = "
+                            "mean of the per-task losses (ee, ner, re); famo = FAMO (Liu et al. 2023) weights; "
+                            "nashmtl = Nash-MTL (Navon et al. 2022), fairgrad = FairGrad (Ban and Ji 2024): "
+                            "weights from the task gradients, one extra backward pass per task; amtl = "
+                            "Achievement-based MTL (Yun and Cho 2023): weights from each task's dev score over its "
+                            "teacher's, set after every dev evaluation, weighted geometric mean of the task losses")
+    group.add_argument("--amtl-potential", type=str, default=None,
+                       help="amtl: task potentials as dev scores in %%, e.g. \"ee=76.2,ner=89.4,re=45.0\"; default: "
+                            "read from the --teacher-peft-paths teachers' log.txt (mean over a task's teachers)")
+    group.add_argument("--amtl-focusing", type=float, default=2.0, help="amtl: focusing factor (authors' default 2)")
+    group.add_argument("--amtl-margin", type=float, default=0.05,
+                       help="amtl: potential = teacher score x (1 + margin) (authors' default 0.05)")
+    group.add_argument("--fairgrad-alpha", type=float, default=2.0,
+                       help="FairGrad: alpha of the alpha-fair utility (1 = the Nash-MTL condition)")
+    group.add_argument("--famo-lr", type=float, default=0.025, help="FAMO: Adam LR of the task logits")
+    group.add_argument("--famo-gamma", type=float, default=0.01, help="FAMO: weight decay of the task logits")
 
     group.add_argument('--warmup-iters', type=int, default=0,
                        help='percentage of data to warmup on (.01 = 1% of all '
@@ -179,6 +201,17 @@ def add_hp_args(parser: argparse.ArgumentParser):
                             "entity/type, RE subject/relation/object): legacy = the original EventKD search, each "
                             "string after the previous one starting at the top of the prompt; response = each string "
                             "where the answer JSON writes it")
+    group.add_argument("--span-schedule", type=str, default="kd", choices=["kd", "constant"],
+                       help="kd: the span loss is part of the KD term and gets its weight (with --kd-schedule "
+                            "anneal it fades out with the KD loss); constant: added on its own, w_span_loss all along")
+    group.add_argument("--span-dist", type=str, default="mse", choices=["mse", "l1"],
+                       help="how the span loss compares the student's and the teacher's span cosine similarities: "
+                            "mse = squared difference (the EventKD code); l1 = absolute difference (the EventKD paper)")
+    group.add_argument("--w-fdd-loss", type=float, default=0.0,
+                       help="FDD (Gong et al. 2025) baseline: weight of its feature-dynamics loss, added to the KD "
+                            "term on the --student/teacher_layer_mapping layers; 0 = off")
+    group.add_argument("--fdd-temperature", type=float, default=2.0,
+                       help="FDD: temperature of its trajectory KL (2.0 in open-ed/fdd_finetune.py)")
 
     return parser
 
@@ -214,6 +247,12 @@ def add_distillm_args(parser: argparse.ArgumentParser):
 
     # skew kld
     group.add_argument("--skew-alpha", type=float, default=0.1)
+
+    # AMiD (alpha-mixture assistant distribution KD; aailab-kaist/AMiD defaults, as OpenED)
+    group.add_argument("--amid-alpha", type=float, default=0.5)
+    group.add_argument("--amid-lam", type=float, default=0.5)
+    group.add_argument("--amid-div-name", type=str, default="fkl", choices=["fkl", "ab"])
+    group.add_argument("--amid-div-order", type=str, default="pr", choices=["pr", "qr", "rp", "rq"])
     
     # student generation
     group.add_argument("--student-gen", action="store_true")

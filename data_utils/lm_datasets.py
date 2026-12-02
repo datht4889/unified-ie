@@ -143,11 +143,14 @@ class LMTrainDataset(Dataset):
         """Rows with "unknown_args" (MAVEN, RAMS: no argument annotation) write every event as
         [trigger, type, []]. That [] means "not annotated", not "no arguments", so the tokens that
         overlap it get no loss (CE and KD both read label != -100). With the Qwen3 tokenizer the
-        slot is the single token ' []'. Returns, per row, the token indices in prompt + response."""
+        slot is the single token ' []'. Returns, per row, the token indices in prompt + response.
+        Only when some EE row here does annotate arguments: with --datasets maven (or rams) alone nothing
+        teaches the student that token, it writes broken JSON and scores 0 (run12), so it keeps its loss."""
+        mask = any(x.get("task", "ee") == "ee" and not x.get("unknown_args") for x in self.raw)
         self.unknown_arg_tokens = []
         for item, full_text, offsets in zip(self.raw, self.full_texts, self.offset_mapping):
             tokens = []
-            if item.get("unknown_args"):
+            if mask and item.get("unknown_args"):
                 start = len(item["prompt"])
                 spans = [(start + m.start(1), start + m.end(1))
                          for m in re.finditer(r'", (\[\])\]', item["response"])]
@@ -178,7 +181,8 @@ class LMTrainDataset(Dataset):
             "span_offsets": self.span_offsets[index],
             "offset_mapping": self.offset_mapping[index],
             "unknown_arg_tokens": self.unknown_arg_tokens[index],
-            "dataset": self.raw[index].get("dataset")   # picks the teacher with --teacher-peft-paths
+            "dataset": self.raw[index].get("dataset"),  # picks the teacher with --teacher-peft-paths
+            "task": self.raw[index].get("task")         # splits the loss by task with --mto
         }
 
     def _process_lm(self, i, samp, model_data, no_model_data, gen_data):
@@ -256,7 +260,8 @@ class LMTrainDataset(Dataset):
             "loss_mask": torch.zeros(bs, max_length),
             "span_offsets": [sample["span_offsets"] for sample in samples],
             "offset_mapping": torch.concat([sample["offset_mapping"] for sample in samples]),
-            "dataset": [sample["dataset"] for sample in samples]
+            "dataset": [sample["dataset"] for sample in samples],
+            "task": [sample["task"] for sample in samples]
         }
         
         gen_data = {

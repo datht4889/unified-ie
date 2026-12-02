@@ -8,6 +8,10 @@
 # SUBSET=a: train on a fixed subset where dataset d keeps rows prop. to n_d^a, drawn once with the seed (the
 # same rows in every run, BAM included); at 0.5 that's 41,183 of the 148,583 rows. Same 5 epochs over it, so
 # no row is seen more often than in full-data training.
+# MTO=equal|famo: weight the EE, NER and RE losses (mto.py): equal = their mean, famo = FAMO weights; default
+# none = one token mean over the batch. Saved under sft_0.6B_mt_v2[_subset0.5]_mto<MTO>.
+# DATASET=<name> (ace, geneva, maven, rams, conll03, ontonotes, tacred, fewrel): only that dataset's rows, the SFT
+# baseline of a single-teacher KD run (bam_0.6B_4B.sh with the same DATASET); saved under sft_0.6B_mt_v2_<name>.
 # Standalone: run.sh-style GPU and PORT (defaults below).
 
 GPUS=(${GPU:-7})
@@ -24,6 +28,8 @@ DISTRIBUTED_ARGS="--nproc_per_node $GPUS_PER_NODE                   --nnodes $NN
 DATA=mt_v2
 BASE_PATH=.
 SUBSET=${SUBSET:-}
+MTO=${MTO:-none}
+DATASET=${DATASET:-}
 # model
 CKPT_NAME="qwen3-0.6B"
 CKPT="Qwen/Qwen3-0.6B"
@@ -34,16 +40,17 @@ DATA_DIR="${BASE_PATH}/processed_data/general_domain/${DATA}/qwen/"
 # hp: one 80GB GPU (B200): micro-batch 16 x GRAD_ACC 2 = effective batch 32, as the per-task students
 BATCH_SIZE=16
 LR=0.00005
+STUDENT_LORA=${STUDENT_LORA:-0}           # 8 = LoRA student of the EventKD paper (see below), adds _lora8
+[ "${STUDENT_LORA}" != 0 ] && LR=0.0001
 GRAD_ACC=2
 EVAL_BATCH_SIZE=128
 EPOCHS=5
 # length
 MAX_LENGTH=768
 # runtime
-SAVE_PATH="${BASE_PATH}/results/qwen3/general_domain/sft_0.6B_${DATA}${SUBSET:+_subset${SUBSET}}"
-# seed
-SEED=42
-
+EVAL_MODE=${EVAL_MODE:-every}   # every: test answers after every epoch; best: only when dev improves
+SEED=${SEED:-42}               # another value adds _seed<SEED> to the save dir
+SAVE_PATH="${BASE_PATH}/results/qwen3/general_domain/sft_0.6B_${DATA}${DATASET:+_${DATASET}}${SUBSET:+_subset${SUBSET}}$([ "${MTO}" != none ] && echo "_mto${MTO}")$([ "${STUDENT_LORA}" != 0 ] && echo "_lora${STUDENT_LORA}")$([ "${SEED}" != 42 ] && echo "_seed${SEED}")"
 
 OPTS=""
 # model
@@ -57,10 +64,11 @@ OPTS+=" --data-dir ${DATA_DIR}"
 OPTS+=" --num-workers 0"
 OPTS+=" --dev-num -1"
 [ -n "${SUBSET}" ] && OPTS+=" --subset-alpha ${SUBSET}"
-# score each source dataset in its own labels (EE and NER maps); dev answers every epoch, test answers when
-# the mean of the three task scores on dev improves
+[ -n "${DATASET}" ] && OPTS+=" --datasets ${DATASET}"
+# score each source dataset in its own labels (EE and NER maps); dev answers every epoch, test answers
+# every epoch (EVAL_MODE=every) or when the mean of the three task scores on dev improves (best)
 OPTS+=" --label-map ${BASE_PATH}/data/general_domain/ee_label_map.tsv,${BASE_PATH}/data/general_domain/ner_label_map.tsv"
-OPTS+=" --eval-gen-mode best"
+OPTS+=" --eval-gen-mode ${EVAL_MODE}"
 # pad each batch to its longest row
 OPTS+=" --dynamic-pad"
 # hp
@@ -74,6 +82,7 @@ OPTS+=" --lr-decay-style wrmup_cosine"
 OPTS+=" --weight-decay 1e-2"
 OPTS+=" --clip-grad 1.0"
 OPTS+=" --epochs ${EPOCHS}"
+OPTS+=" --mto ${MTO}"
 # length: NER prompts need 480
 OPTS+=" --max-length ${MAX_LENGTH}"
 OPTS+=" --max-prompt-length 480"
@@ -93,6 +102,9 @@ OPTS+=" --deepspeed"
 OPTS+=" --deepspeed_config ${BASE_PATH}/configs/deepspeed/ds_config_bf16.json"
 # type
 OPTS+=" --type lm"
+# STUDENT_LORA > 0: LoRA student as in the EventKD paper (rank STUDENT_LORA, alpha 16, dropout 0.1, every
+# projection), lr 1e-4; 0 = full fine-tuning
+[ "${STUDENT_LORA}" != 0 ] && OPTS+=" --peft lora --peft-lora-r ${STUDENT_LORA} --peft-lora-alpha 16 --peft-lora-dropout 0.1"
 # gen: greedy (no --do-sample)
 
 

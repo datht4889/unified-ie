@@ -62,6 +62,7 @@ One student on all three tasks (`mt_v2`), the SFT baseline and multi-teacher KD 
 bash run4.sh                                                              # all six runs below, GPUs 4-7 (SMOKE=1 for a quick check)
 bash scripts/general_domain/mt/sft_student_0.6B_mt_v2.sh                 # CE only, every row once per epoch, 5 epochs
 SUBSET=0.5 bash scripts/general_domain/mt/sft_student_0.6B_mt_v2.sh      # fixed square-root subset, 5 epochs
+DATASET=ace bash scripts/general_domain/mt/sft_student_0.6B_mt_v2.sh     # one dataset only (run12.sh: every dataset x SFT and the KD baselines)
 bash scripts/general_domain/bam_0.6B_4B.sh mt_v2                          # BAM, 8 teachers
 KD_SCHEDULE=constant KD_TYPE=sfkl W_SPAN=1.0 bash scripts/general_domain/bam_0.6B_4B.sh mt_v2   # EventKD losses, same teachers
 bash scripts/general_domain/bam_0.6B_4B.sh ee_v1                          # EE only, 4 teachers
@@ -71,15 +72,42 @@ Two data settings, both without duplicated rows: all 148,583 train rows, or with
 
 The BAM student (full fine-tuning, same data and hyperparameters as the SFT student of that folder) learns from Qwen3-4B LoRA teachers, one per source dataset, and each row is distilled only from the teacher of its own dataset (`--teacher-peft-paths ace=<dir>,conll03=<dir>,...`): on `mt_v2` the four `ee_v2` teachers, the two `ner_v2` ones, TACRED and FewRel. The base 4B is loaded once with one unmerged adapter per dataset. Each batch runs one teacher forward per dataset in it and puts the logits and hidden states back in row order. That's fine for the span loss, since it only compares spans inside a row. Without `TEACHERS=`, the script takes each teacher's best dev epoch from its results dir (`sft_4B_<data>_<dataset>`, `sft_4B_re_<dataset>`) (`tools/best_lora.py`; a `PEFT_PATH` continuation in `<settings>-from<step>` competes on its dev score too).
 
-Every part is its own switch, so a rerun only changes a flag; the run dir `bam_0.6B_4B_<data>/<type>_<schedule>_span<w>[_<locate>][_subset<a>]` is named after them:
+Every part is its own switch, so a rerun only changes a flag; the run dir `bam_0.6B_4B_<data>/<type>_<schedule>_span<w>[_<locate>][_subset<a>][_mto<mode>]` is named after them:
 
 - `--kd-schedule anneal` (`KD_SCHEDULE`): BAM's teacher annealing, the KD weight goes linearly from 1 to 0 over training, so the student starts on the teacher and ends on the gold labels. `constant` uses `--kd-ratio`.
 - `--type fkl` (`KD_TYPE`): forward KL, which is BAM's loss (CE on the teacher's distribution). `sfkl` is the skewed KL from EventKD.
 - `--w-span-loss` (`W_SPAN`): 0 turns the span loss off and skips the teacher's hidden states; 1.0 is EventKD's. Spans: EE trigger, event type, argument, role; NER entity and its type; RE subject, relation, object. A row needs two spans to give a pair (OntoNotes: 45% of rows have no entity).
 - `--span-locate` (`SPAN_LOCATE`, only with `W_SPAN` > 0): `response` (the script's default) takes every span where the answer JSON writes it. `legacy` (the code default, so `eventkd_0.6B_4B.sh` is unchanged) is the original EventKD search: each string is looked for after the previous one from the top of the prompt, so on mt_v2 train about 20% of EE and NER spans and 32% of RE spans land in the input sentence (mostly the first span of a row), the rest in the answer, 0.2-0.3% in the system prompt, and 608 inside a longer string (type `death` inside trigger `deaths`). With `response` every span is the exact JSON string and keeps its tokens.
+- `--span-dist` (`SPAN_DIST`, only with `W_SPAN` > 0): `mse` (default) compares the student's and the teacher's span cosine similarities by squared difference, as the EventKD code does. `l1` takes the absolute difference, as the EventKD paper writes it. The differences are small (often ~0.05), so `l1` gives a much larger loss and a gradient that doesn't fade as they shrink. Run dirs get `_l1`. The training log prints the weighted span loss as `train | span (...)` lines (not with `--mto`).
 - `--subset-alpha` (`SUBSET`): the same square-root subset as the SFT student.
+- `--mto` (`MTO`, also in `sft_student_0.6B_mt_v2.sh`): how the EE, NER and RE losses are weighted (`mto.py`). `none` (default) is the old loss, one token mean over the batch, so a task weighs as much as its share of the answer tokens. `equal` splits the loss by the rows' `task` field, each task a token mean over its own rows (CE, KD and span loss), and takes their mean. `famo` weights the task losses with FAMO (Liu et al., NeurIPS 2023): one logit per task, loss `sum_k z_k log L_k / c`, and after each optimizer step the same micro-batches are scored again (one extra student forward, the teacher outputs are kept) so the weights move toward the task whose log loss fell least. `--famo-lr 0.025` and `--famo-gamma 0.01` are the defaults of the authors' code. `amtl` (BAM script only) is Achievement-based MTL (Yun and Cho, ICCV 2023): each task's potential is its teacher's dev score (the last `BEST dev` line of the teacher's `log.txt`, mean over a task's teachers; `AMTL_POTENTIAL="ee=76.2,ner=89.4,re=45.0"` overrides it) times 1.05; after every dev evaluation the task dev scores go into an EMA `a_k`, the weights become `softmax_k((1 - a_k / P_k)^2)` (base clamped at 0) and the loss is `prod_k L_k^w_k`. Weights are uniform until the first dev evaluation, so with one evaluation per epoch they change 4 times in 5 epochs. It logs `amtl | ...` lines after each dev evaluation. The weights and task losses go to `log.txt` as `mto ...` lines. Run dirs get `_mto<mode>`. Not with `--kd-token-weight`.
 
 Checked on CPU with a tiny Qwen3 and random LoRAs: each row's routed logits and hidden states match its own merged LoRA to float error (relative 3e-5, while the two teachers differ by 1.22), the span loss and KL run on a real ee_v1 dev batch mixing all four datasets and on an `mt_v2` batch with one row of each of the 8 datasets (8 adapters, every row equal to its own adapter alone), and a LoRA student's layers are the same through `get_decoder()` as before.
+
+### Biomedical and Vietnamese data
+
+Two separate experiments, never mixed with `general_domain` (own data, teachers, students, results dirs). `download.txt` fetches `specific_domain.zip` and `vietnamese.zip` (`data/<domain>/label_map.tsv` + `processed_data/<domain>/{ner,re,ee,all}/qwen`); `run9.sh` unpacks them. How the data was built: `specific_domain/README.md` and `vietnamese/README.md` on HF.
+
+| domain | NER | RE | EE | `all` train rows |
+|---|---|---|---|---|
+| `specific_domain` | bc5cdr | ddi | phee | 13,270 |
+| `vietnamese` | vlsp2021 (1/3 of its train) | vlsp2020 | bkee | 16,127 |
+
+```bash
+bash run9.sh                                                         # every job below, GPUs 0-1 (SMOKE=1 for a quick check)
+bash scripts/domains/sft_teacher_4B.sh vietnamese ner vlsp2021       # one Qwen3-4B LoRA teacher: <domain> <folder> <dataset>
+bash scripts/domains/sft_student_0.6B.sh vietnamese                  # SFT student on <domain>/all
+bash run10.sh                                                        # per dataset: SFT, single-teacher EventKD, sfkl (after run9.sh)
+bash run11.sh                                                        # per dataset: KD baselines fkl, rkl, srkl, csd, amid (after run9.sh)
+bash train_teachers.sh                                               # only the 14 teachers (general, bio, vn), GPUs 0-7; skips trained ones (FORCE=1: all)
+bash run13.sh                                                        # RAMS reruns of run12.sh, multi-task bam_kd0.5 (+ Nash-MTL, FairGrad on bio/vn), FDD baseline, GPUs 0-7
+bash run14.sh                                                        # LoRA student (STUDENT_LORA=8, as the EventKD paper): all 9 baselines on the 11 datasets without paper numbers, Ours on ee_v2, amtl bio/vn; 8 GPUs, ~18 h
+bash run15.sh                                                        # the 18 run14 jobs not finished at the 2026-12-02 crash (FewRel x4, OntoNotes x9, Ours EE x3, amtl x2); skips any that did finish; 8 GPUs, ~9 h
+DATASET=bkee bash scripts/domains/sft_student_0.6B.sh vietnamese     # SFT student on one dataset of <domain>/all
+DOMAIN=vietnamese KD_TYPE=sfkl W_SPAN=1.0 bash scripts/general_domain/bam_0.6B_4B.sh all   # EventKD, the domain's teachers
+```
+
+Same hyperparameters as the `general_domain` teachers and `mt_v2` students; prompts are the `general_domain` ones, `--max-prompt-length 480`, one identity `label_map.tsv` per domain. Results go to `results/qwen3/<domain>/` (`sft_4B_<folder>_<dataset>`, `sft_0.6B_all`, `bam_0.6B_4B_all/<run>`); `bam_0.6B_4B.sh` reads its teachers from there when `DOMAIN` is set and keeps every other switch.
 
 Student SFT baseline (Qwen3-0.6B, full fine-tuning, CE only):
 
@@ -93,7 +121,7 @@ bash scripts/general_domain/sft_student_0.6B.sh ee_v1 0.5      # square-root bal
 Things that differ from the original EventKD scripts:
 
 - `--label-map`: dev/test are also scored per dataset in its own labels. A predicted label the row's dataset doesn't use is dropped, and RAMS is scored on its 38 level-2 types. `grep RESULT log.txt` gives one line per dataset and split.
-- `--eval-gen-mode best`: dev answers after every epoch, test answers only when the dev score (mean of per-dataset trigger F1) beats the best so far, marked by a `BEST` line. `every` keeps the old schedule.
+- `--eval-gen-mode`: dev answers after every epoch; `every` also scores test after every epoch, `best` only when the dev score (mean of per-dataset trigger F1) beats the best so far. The best dev epoch is marked by a `BEST` line and is the one reported. The student scripts take `EVAL_MODE=every` (default since run13; up to run12 it was `best`) and `SEED=42` (another seed adds `_seed<SEED>` to the save dir).
 - Decoding is greedy (no `--do-sample`). `do_sample` is passed straight to `generate()`, because transformers otherwise fills it from Qwen3's `generation_config.json`, which samples.
 - `process_data.py` drops train/dev rows longer than `--max-prompt-length` / `--max-length` instead of cutting them (10 train rows, 1 dev row). Test rows are never dropped.
 
